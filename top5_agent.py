@@ -12,10 +12,11 @@ Potrebne promenljive okruženja (na GitHub-u se podešavaju kao "Secrets"):
   TELEGRAM_CHAT_ID    broj tvog četa sa botom
 
 Opciono:
-  ANTHROPIC_API_KEY   ključ za Anthropic (Claude) API; ako postoji, poruci se dodaje
-                      kratak komentar koji napiše LLM. Bez ključa (ili ako poziv
-                      ne uspe) poruka se šalje normalno, samo bez komentara.
-  ANTHROPIC_MODEL     model koji piše komentar (podrazumevano claude-haiku-5-5)
+  GITHUB_TOKEN        token za GitHub Models (besplatan LLM); u GitHub Actions ga
+                      workflow sam prosleđuje, ništa ne podešavaš. Ako postoji,
+                      poruci se dodaje kratak komentar koji napiše LLM. Bez tokena
+                      (ili ako poziv ne uspe) poruka se šalje normalno, bez komentara.
+  LLM_MODEL           model koji piše komentar (podrazumevano openai/gpt-4.1-mini)
   DRY_RUN=1           ne šalje poruku, nego je samo ispiše
 """
 
@@ -39,9 +40,8 @@ DEEZER_URL = f"https://api.deezer.com/chart/0/tracks?limit={COMPARE_DEPTH}"
 STATE_FILE = Path(__file__).resolve().parent / "state" / "history.json"
 HISTORY_DAYS = 14
 
-ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
-ANTHROPIC_VERSION = "2023-06-01"
-DEFAULT_MODEL = "claude-haiku-5-5"
+LLM_URL = "https://models.github.ai/inference/chat/completions"   # GitHub Models (besplatno)
+DEFAULT_MODEL = "openai/gpt-4.1-mini"
 COMMENT_MAX_CHARS = 400       # LLM komentar se seče na ovu dužinu, da poruka ostane kratka
 
 DANI = ["ponedeljak", "utorak", "sreda", "četvrtak", "petak", "subota", "nedelja"]
@@ -138,18 +138,18 @@ def movement(track_id: int, position: int, prev: dict | None) -> tuple[str, str]
     return "=", "#888780"
 
 
-# ------------------------------------------------- LLM komentar (Anthropic API)
+# ------------------------------------------- LLM komentar (GitHub Models, besplatno)
 def generate_comment(top: list[dict], prev: dict | None, attempts: int = 2) -> str | None:
     """
-    Traži od LLM-a (Claude, preko Anthropic Messages API-ja) kratak komentar dana
+    Traži od LLM-a (preko besplatnog GitHub Models API-ja) kratak komentar dana
     na osnovu današnjeg top 5. Vraća tekst ili None.
 
-    Komentar je dodatak: ako nema ključa ili poziv ne uspe, vraća None i
+    Komentar je dodatak: ako nema tokena ili poziv ne uspe, vraća None i
     agent svejedno šalje običnu poruku (LLM nikad ne sme da obori slanje liste).
     """
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if not api_key:
-        print("ANTHROPIC_API_KEY nije podešen, šaljem poruku bez komentara.", file=sys.stderr)
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        print("GITHUB_TOKEN nije podešen, šaljem poruku bez komentara.", file=sys.stderr)
         return None
 
     # LLM dobija samo podatke koje već imamo; ne tražimo od njega da "zna" pesme.
@@ -172,29 +172,30 @@ def generate_comment(top: list[dict], prev: dict | None, attempts: int = 2) -> s
         "albumima, izvođačima ili njihovim rezultatima. Vrati samo tekst komentara."
     )
     body = json.dumps({
-        "model": os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
+        "model": os.environ.get("LLM_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
         "max_tokens": 200,
-        "system": system,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
     }).encode("utf-8")
 
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
             req = urllib.request.Request(
-                ANTHROPIC_URL, data=body,
+                LLM_URL, data=body,
                 headers={
-                    "x-api-key": api_key,
-                    "anthropic-version": ANTHROPIC_VERSION,
-                    "content-type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "Content-Type": "application/json",
                 },
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 payload = json.load(resp)
-            text = "".join(
-                block.get("text", "") for block in payload.get("content", [])
-                if block.get("type") == "text"
-            ).strip()
+            choices = payload.get("choices") or [{}]
+            text = ((choices[0].get("message") or {}).get("content") or "").strip()
             if not text:
                 raise RuntimeError("LLM je vratio prazan odgovor")
             return text[:COMMENT_MAX_CHARS]
