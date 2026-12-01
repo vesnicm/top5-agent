@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write          # da bi agent mogao da sačuva današnju listu za sutrašnje poređenje
+  models: read             # besplatan LLM preko GitHub Models (komentar dana)
 
 concurrency:
   group: top5
@@ -27,7 +28,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # opciono: LLM komentar uz listu
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # ugrađen token, ne dodaješ ga ti; koristi se za besplatan LLM komentar
           TRIGGER_SCHEDULE: ${{ github.event.schedule }}
         run: python3 top5_agent.py
 
