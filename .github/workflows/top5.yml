@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: write          # da bi agent mogao da sačuva današnju listu za sutrašnje poređenje
-  models: read             # besplatan LLM preko GitHub Models (komentar dana)
 
 concurrency:
   group: top5
@@ -22,13 +21,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Preuzmi kod
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Pošalji top 5
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # ugrađen token, ne dodaješ ga ti; koristi se za besplatan LLM komentar
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}   # besplatan Gemini ključ: LLM komentar uz listu
           TRIGGER_SCHEDULE: ${{ github.event.schedule }}
         run: python3 top5_agent.py
 
@@ -39,4 +38,7 @@ jobs:
           git add state/history.json 2>/dev/null || exit 0
           git diff --cached --quiet && exit 0
           git commit -m "Lista za $(TZ=Europe/Belgrade date +%F)"
+          # Ako je u međuvremenu neko drugi nešto sačuvao (npr. drugo pokretanje),
+          # prvo preuzmi te izmene, pa tek onda pošalji; kod sukoba važi današnja lista.
+          git pull --rebase -X theirs origin main
           git push
