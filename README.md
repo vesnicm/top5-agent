@@ -4,7 +4,7 @@ Svakog dana u 9h (po beogradskom vremenu) šalje ti Telegram poruku sa 5 najslu�
 
 U poruci: pozicija, naslov, izvođač, trajanje, link „Slušaj na Deezer-u“ i oznaka promene u odnosu na prethodni dan (▲ / ▼ / = / NOVO).
 
-LLM komentar (besplatno): agent pozove Google Gemini (besplatan nivo Gemini API-ja) koji na osnovu današnje liste napiše kratak komentar dana na srpskom, pa se on doda na kraj poruke. Potreban je besplatan ključ iz Google AI Studio, sačuvan kao tajna `GEMINI_API_KEY` (kartica nije potrebna). LLM dobija samo podatke sa liste (naslov, izvođač, promena pozicije). Ako ključa nema ili poziv ne uspe, poruka se šalje normalno, samo bez komentara. Model se menja promenljivom `LLM_MODEL` (podrazumevano `gemini-2.5-flash`).
+LLM komentar (besplatno): komentar dana piše AI agent (Google Gemini, besplatan nivo). Agent na početku ne dobija listu, nego alate koje sam bira: današnja lista, istorija pozicija pesme, detalji pesme i podaci o izvođaču. Sam odluči šta je zanimljivo, proveri to alatima i tek onda napiše komentar. Potreban je besplatan ključ iz Google AI Studio, sačuvan kao tajna `GEMINI_API_KEY` (kartica nije potrebna). Koje je alate agent pozvao vidiš u log-u koraka „Pošalji top 5“. Ako ključa nema ili agent ne uspe, poruka se šalje normalno, samo bez komentara. Model se menja promenljivom `LLM_MODEL` (podrazumevano `gemini-3.5-flash-lite`).
 
 ## Šta je u paketu
 

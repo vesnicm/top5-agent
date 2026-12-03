@@ -138,48 +138,145 @@ def movement(track_id: int, position: int, prev: dict | None) -> tuple[str, str]
     return "=", "#888780"
 
 
-# ---------------------------------------- LLM komentar (Google Gemini, besplatno)
-def generate_comment(top: list[dict], prev: dict | None, attempts: int = 2) -> str | None:
-    """
-    Traži od LLM-a (Google Gemini API, besplatan nivo) kratak komentar dana
-    na osnovu današnjeg top 5. Vraća tekst ili None.
+# ------------------------------------------------------- alati koje agent sme da koristi
+# Ovo su obične Python funkcije. LLM ih ne pokreće sam: on samo kaže "pozovi alat X
+# sa ovim argumentima", naš kod ga pozove i vrati mu rezultat. Tako LLM odlučuje
+# ŠTA da proveri, a mi kontrolišemo KAKO se to radi.
 
-    Komentar je dodatak: ako nema ključa ili poziv ne uspe, vraća None i
-    agent svejedno šalje običnu poruku (LLM nikad ne sme da obori slanje liste).
-    """
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        print("GEMINI_API_KEY nije podešen, šaljem poruku bez komentara.", file=sys.stderr)
-        return None
-    model = os.environ.get("LLM_MODEL", "").strip() or DEFAULT_MODEL
+def deezer_get(path: str) -> dict:
+    req = urllib.request.Request(f"https://api.deezer.com/{path}", headers={"User-Agent": "top5-agent/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        payload = json.load(resp)
+    if isinstance(payload, dict) and "error" in payload:
+        raise RuntimeError(f"Deezer greška: {payload['error']}")
+    return payload
 
-    # LLM dobija samo podatke koje već imamo; ne tražimo od njega da "zna" pesme.
-    lista = []
-    for pos, t in enumerate(top, start=1):
-        label, _ = movement(t["id"], pos, prev)
-        lista.append(f"{pos}. {t['title']} - {t['artist']}" + (f" ({label})" if label else ""))
 
-    prompt = (
-        "Evo današnjih 5 najslušanijih pesama na Deezer-u"
-        + (" (u zagradi je promena u odnosu na juče: NOVO, ▲ ili ▼ je promena pozicije, = bez promene)"
-           if prev is not None else "")
-        + ":\n\n" + "\n".join(lista)
-    )
-    system = (
-        "Pišeš kratak jutarnji komentar uz dnevnu top listu pesama, za poruku na Telegramu. "
-        "Piši na srpskom jeziku (latinica), najviše 2 rečenice, opušteno i bez emotikona. "
-        "Osvrni se na ono što se vidi u listi: ko je na vrhu, ima li novih pesama, ko se penje ili pada. "
-        "Koristi isključivo podatke koje dobiješ. Ne izmišljaj činjenice o pesmama, "
-        "albumima, izvođačima ili njihovim rezultatima. Vrati samo tekst komentara."
-    )
+class AgentTools:
+    """Alati agenta. Imaju pristup današnjoj listi i istoriji prethodnih dana."""
+
+    def __init__(self, chart: list[dict], history: dict, today: str):
+        self.chart = chart
+        self.history = history
+        self.today = today
+        self.prev = previous_positions(history, today)
+
+    def get_today_chart(self, limit: int = 10) -> dict:
+        limit = max(1, min(int(limit), len(self.chart)))
+        rows = []
+        for pos, t in enumerate(self.chart[:limit], start=1):
+            label, _ = movement(t["id"], pos, self.prev)
+            rows.append({"position": pos, "track_id": t["id"], "title": t["title"],
+                         "artist": t["artist"], "change_vs_yesterday": label or "nepoznato"})
+        return {"date": self.today, "tracks": rows}
+
+    def get_position_history(self, track_id: int) -> dict:
+        track_id = int(track_id)
+        days = {}
+        for day in sorted(d for d in self.history if d < self.today):
+            ids = self.history[day]
+            days[day] = ids.index(track_id) + 1 if track_id in ids else None
+        today_ids = [t["id"] for t in self.chart]
+        days[self.today] = today_ids.index(track_id) + 1 if track_id in today_ids else None
+        return {"track_id": track_id,
+                "note": f"pozicija u top {COMPARE_DEPTH} po danima; null = nije bila na listi",
+                "positions": days}
+
+    def get_track_details(self, track_id: int) -> dict:
+        t = deezer_get(f"track/{int(track_id)}")
+        return {
+            "title": t.get("title"),
+            "album": (t.get("album") or {}).get("title"),
+            "release_date": t.get("release_date"),
+            "artists": sorted({c.get("name") for c in t.get("contributors", []) if c.get("name")}),
+            "explicit_lyrics": t.get("explicit_lyrics"),
+            "duration_seconds": t.get("duration"),
+        }
+
+    def get_artist_info(self, artist_name: str) -> dict:
+        found = deezer_get(f"search/artist?q={urllib.parse.quote(str(artist_name))}&limit=1").get("data") or []
+        if not found:
+            return {"error": f"Izvođač '{artist_name}' nije pronađen"}
+        a = found[0]
+        top = deezer_get(f"artist/{a['id']}/top?limit=5").get("data") or []
+        return {"name": a.get("name"), "fans_on_deezer": a.get("nb_fan"),
+                "number_of_albums": a.get("nb_album"),
+                "most_popular_tracks": [t.get("title") for t in top]}
+
+    def run(self, name: str, args: dict) -> dict:
+        tool = TOOL_FUNCTIONS.get(name)
+        if tool is None:
+            return {"error": f"Nepoznat alat: {name}"}
+        try:
+            return tool(self, **args)
+        except Exception as exc:  # greška alata ide nazad LLM-u, ne obara agenta
+            return {"error": str(exc)}
+
+
+TOOL_FUNCTIONS = {
+    "get_today_chart": AgentTools.get_today_chart,
+    "get_position_history": AgentTools.get_position_history,
+    "get_track_details": AgentTools.get_track_details,
+    "get_artist_info": AgentTools.get_artist_info,
+}
+
+# Opis alata za LLM: ime, šta radi i koje argumente prima (JSON šema).
+TOOL_DECLARATIONS = [
+    {
+        "name": "get_today_chart",
+        "description": "Vraća današnju Deezer top listu: pozicija, track_id, naslov, izvođač "
+                       "i promena u odnosu na juče (NOVO, ▲ n, ▼ n, =).",
+        "parameters": {"type": "object", "properties": {
+            "limit": {"type": "integer", "description": "Koliko pesama, 1 do 50."}},
+            "required": ["limit"]},
+    },
+    {
+        "name": "get_position_history",
+        "description": "Vraća poziciju pesme na listi za svaki sačuvani dan (do 14 dana unazad) "
+                       "i za danas. Korisno da se vidi koliko dugo je pesma na vrhu ili kako se kretala.",
+        "parameters": {"type": "object", "properties": {
+            "track_id": {"type": "integer", "description": "track_id iz get_today_chart."}},
+            "required": ["track_id"]},
+    },
+    {
+        "name": "get_track_details",
+        "description": "Detalji pesme sa Deezer-a: album, datum izlaska, svi izvođači, eksplicitan tekst.",
+        "parameters": {"type": "object", "properties": {
+            "track_id": {"type": "integer", "description": "track_id iz get_today_chart."}},
+            "required": ["track_id"]},
+    },
+    {
+        "name": "get_artist_info",
+        "description": "Podaci o izvođaču sa Deezer-a: broj fanova, broj albuma i najpopularnije pesme.",
+        "parameters": {"type": "object", "properties": {
+            "artist_name": {"type": "string", "description": "Ime izvođača."}},
+            "required": ["artist_name"]},
+    },
+]
+
+
+# ------------------------------------------- agent: LLM sam bira alate (Google Gemini)
+AGENT_SYSTEM = (
+    "Ti si muzički agent koji piše kratak jutarnji komentar uz dnevnu Deezer top 5 listu, "
+    "za poruku na Telegramu. Na početku NE znaš današnju listu: koristi alate da je saznaš. "
+    "Zatim sam odluči šta je zanimljivo i proveri to alatima, na primer koliko dugo je pesma "
+    "na vrhu, kada je izašla ili koliko fanova ima izvođač. Ne moraš da koristiš sve alate. "
+    "Kad imaš dovoljno podataka, napiši komentar: srpski jezik, latinica, najviše 3 rečenice, "
+    "opušteno, bez emotikona, o pesmama iz top 5. Koristi isključivo podatke dobijene iz alata "
+    "i ne izmišljaj ništa. Vrati samo tekst komentara."
+)
+AGENT_MAX_STEPS = 6           # najviše 6 krugova "LLM -> alati -> LLM", da agent ne bi kružio unedogled
+
+
+def gemini_request(api_key: str, model: str, contents: list[dict], attempts: int = 2) -> dict:
+    """Jedan poziv Gemini API-ja. Vraća sadržaj odgovora (content) modela."""
     body = json.dumps({
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        # Ima mesta i za "razmišljanje" modela; sam komentar se svakako seče na COMMENT_MAX_CHARS.
-        "generationConfig": {"maxOutputTokens": 1024},
+        "system_instruction": {"parts": [{"text": AGENT_SYSTEM}]},
+        "contents": contents,
+        "tools": [{"functionDeclarations": TOOL_DECLARATIONS}],
+        "generationConfig": {"maxOutputTokens": 2048},
     }).encode("utf-8")
     url = LLM_URL.format(model=urllib.parse.quote(model, safe=""))
-
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
@@ -187,21 +284,20 @@ def generate_comment(top: list[dict], prev: dict | None, attempts: int = 2) -> s
                 url, data=body,
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 raw = resp.read().decode("utf-8", "replace")
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
                 raise RuntimeError(f"LLM nije vratio JSON, nego: {raw[:200]!r}") from None
             candidates = payload.get("candidates") or []
-            parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-            if not text:
+            content = candidates[0].get("content") if candidates else None
+            if not content or not content.get("parts"):
                 reason = candidates[0].get("finishReason") if candidates else payload.get("promptFeedback")
                 raise RuntimeError(f"LLM je vratio prazan odgovor ({reason})")
-            return text[:COMMENT_MAX_CHARS]
+            return content
         except urllib.error.HTTPError as exc:
-            last_error = f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:200]}"
+            last_error = RuntimeError(f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}")
             if exc.code < 500 and exc.code != 429:
                 break  # pogrešan ključ ili zahtev: ponovni pokušaj ne pomaže
         except Exception as exc:  # mreža, JSON, prazan odgovor...
@@ -209,8 +305,55 @@ def generate_comment(top: list[dict], prev: dict | None, attempts: int = 2) -> s
         print(f"LLM pokušaj {attempt}/{attempts} nije uspeo: {last_error}", file=sys.stderr)
         if attempt < attempts:
             time.sleep(5)
-    print(f"Komentar nije generisan ({last_error}), šaljem poruku bez njega.", file=sys.stderr)
-    return None
+    raise last_error
+
+
+def generate_comment(chart: list[dict], history: dict, today: str) -> str | None:
+    """
+    Agent petlja:
+      1. LLM dobije zadatak i spisak alata (ali NE i podatke).
+      2. LLM odgovori ili tekstom (gotov komentar) ili zahtevom "pozovi alat X".
+      3. Ako traži alat, naš kod ga izvrši i vrati rezultat LLM-u. Nazad na korak 2.
+    Komentar je dodatak: ako bilo šta ne uspe, vraća None i lista se šalje bez njega.
+    """
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print("GEMINI_API_KEY nije podešen, šaljem poruku bez komentara.", file=sys.stderr)
+        return None
+    model = os.environ.get("LLM_MODEL", "").strip() or DEFAULT_MODEL
+    tools = AgentTools(chart, history, today)
+    contents = [{"role": "user", "parts": [{"text":
+        f"Danas je {today}. Napiši komentar dana za današnju top 5 listu."}]}]
+
+    try:
+        for step in range(1, AGENT_MAX_STEPS + 1):
+            content = gemini_request(api_key, model, contents)
+            contents.append(content)   # odgovor modela vraćamo neizmenjen (Gemini to zahteva)
+            calls = [p["functionCall"] for p in content["parts"] if "functionCall" in p]
+
+            if not calls:   # nema zahteva za alate: ovo je gotov komentar
+                text = "".join(p.get("text", "") for p in content["parts"] if not p.get("thought")).strip()
+                if not text:
+                    raise RuntimeError("LLM je završio bez teksta komentara")
+                print(f"Agent je završio posle {step} koraka.", file=sys.stderr)
+                return text[:COMMENT_MAX_CHARS]
+
+            responses = []
+            for call in calls:
+                name, args = call.get("name", ""), call.get("args") or {}
+                print(f"Agent (korak {step}) poziva alat: {name}({json.dumps(args, ensure_ascii=False)})",
+                      file=sys.stderr)
+                result = tools.run(name, args)
+                response = {"name": name, "response": result}
+                if "id" in call:
+                    response["id"] = call["id"]
+                responses.append({"functionResponse": response})
+            contents.append({"role": "user", "parts": responses})
+
+        raise RuntimeError(f"Agent nije završio ni posle {AGENT_MAX_STEPS} koraka")
+    except Exception as exc:
+        print(f"Komentar nije generisan ({exc}), šaljem poruku bez njega.", file=sys.stderr)
+        return None
 
 
 # ------------------------------------------------------------------- poruka
@@ -337,7 +480,7 @@ def main() -> int:
         chart = fetch_chart()
         history = load_history()
         prev = previous_positions(history, today)
-        comment = generate_comment(chart[:TOP_N], prev)
+        comment = generate_comment(chart, history, today)
         message = build_message(chart[:TOP_N], prev, now, manual, comment)
 
         if dry_run:
