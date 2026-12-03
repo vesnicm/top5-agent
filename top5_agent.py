@@ -41,7 +41,7 @@ STATE_FILE = Path(__file__).resolve().parent / "state" / "history.json"
 HISTORY_DAYS = 14
 
 LLM_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"  # Google Gemini
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 COMMENT_MAX_CHARS = 400       # LLM komentar se seče na ovu dužinu, da poruka ostane kratka
 
 DANI = ["ponedeljak", "utorak", "sreda", "četvrtak", "petak", "subota", "nedelja"]
