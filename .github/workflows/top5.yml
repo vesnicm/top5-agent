@@ -32,6 +32,7 @@ jobs:
         run: python3 top5_agent.py
 
       - name: Sačuvaj današnju listu (za poređenje sutra)
+        if: github.ref == 'refs/heads/main'   # probe sa testing grane ne diraju memoriju
         run: |
           git config user.name "top5-agent"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

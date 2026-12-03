@@ -219,11 +219,18 @@ def format_date(now: datetime) -> str:
     return text[0].upper() + text[1:]
 
 
+def is_test_run() -> bool:
+    """Pokretanje sa bilo koje grane osim main (npr. testing) je probno."""
+    branch = os.environ.get("GITHUB_REF_NAME", "")
+    return branch not in ("", "main")
+
+
 def build_message(top: list[dict], prev: dict | None, now: datetime, manual: bool,
                   comment: str | None = None) -> str:
     """Sastavlja Telegram poruku (HTML format koji Telegram podržava)."""
     e = lambda x: html.escape(x, quote=False)
-    lines = [f"<b>Top {TOP_N} najslušanijih na Deezer-u</b>", e(format_date(now)), ""]
+    test = f"[TEST: {e(os.environ['GITHUB_REF_NAME'])}] " if is_test_run() else ""
+    lines = [f"<b>{test}Top {TOP_N} najslušanijih na Deezer-u</b>", e(format_date(now)), ""]
     for pos, t in enumerate(top, start=1):
         label, _ = movement(t["id"], pos, prev)
         mins, secs = divmod(t["duration"], 60)
@@ -282,14 +289,27 @@ def send_telegram(text: str) -> None:
     })
 
 
-def send_cover(track: dict) -> None:
-    """Šalje omot albuma pesme broj 1 kao sliku, sa kratkim opisom ispod."""
+def send_covers(top: list[dict]) -> None:
+    """
+    Šalje omot za svaku pesmu iz top liste, kao jedan album (mreža malih slika).
+    Kad otvoriš sliku, ispod piše pozicija, naslov i izvođač.
+    Telegram sam preuzima slike sa Deezer adresa.
+    """
     e = lambda x: html.escape(x, quote=False)
-    telegram_call("sendPhoto", {
-        "photo": track["cover"],          # Telegram sam preuzme sliku sa Deezer adrese
-        "caption": f"Broj 1 danas: <b>{e(track['title'])}</b>\n{e(track['artist'])}",
-        "parse_mode": "HTML",
-    })
+    photos = [
+        {
+            "type": "photo",
+            "media": t["cover"],
+            "caption": f"<b>{pos}. {e(t['title'])}</b>\n{e(t['artist'])}",
+            "parse_mode": "HTML",
+        }
+        for pos, t in enumerate(top, start=1) if t["cover"]
+    ]
+    if len(photos) >= 2:      # album mora imati 2 do 10 slika
+        telegram_call("sendMediaGroup", {"media": photos})
+    elif photos:              # samo jedna pesma ima omot: pošalji je kao običnu sliku
+        p = photos[0]
+        telegram_call("sendPhoto", {"photo": p["media"], "caption": p["caption"], "parse_mode": "HTML"})
 
 
 def send_error_message(error: Exception) -> None:
@@ -321,19 +341,21 @@ def main() -> int:
         message = build_message(chart[:TOP_N], prev, now, manual, comment)
 
         if dry_run:
-            print(f"DRY_RUN: slika nije poslata: {chart[0]['cover'] or '(nema omota)'}")
+            for pos, t in enumerate(chart[:TOP_N], start=1):
+                print(f"DRY_RUN: omot {pos} nije poslat: {t['cover'] or '(nema omota)'}")
             print(f"DRY_RUN: poruka nije poslata\n\n{message}")
         else:
-            # Slika je dodatak: ako ne uspe, lista svejedno ide.
-            if chart[0]["cover"]:
-                try:
-                    send_cover(chart[0])
-                except Exception as exc:
-                    print(f"Omot nije poslat ({exc}), šaljem samo listu.", file=sys.stderr)
+            # Slike su dodatak: ako ne uspeju, lista svejedno ide.
+            try:
+                send_covers(chart[:TOP_N])
+            except Exception as exc:
+                print(f"Omoti nisu poslati ({exc}), šaljem samo listu.", file=sys.stderr)
             send_telegram(message)
             print("Poruka poslata na Telegram.")
 
-        save_history(history, today, chart)
+        # Probna pokretanja (sa testing grane) ne menjaju memoriju agenta.
+        if not is_test_run():
+            save_history(history, today, chart)
         return 0
     except Exception as exc:
         print(f"Greška: {exc}", file=sys.stderr)
