@@ -15,7 +15,7 @@ Opciono:
   GEMINI_API_KEY      besplatan ključ za Google Gemini API (aistudio.google.com); ako
                       postoji, poruci se dodaje kratak komentar koji napiše LLM. Bez
                       ključa (ili ako poziv ne uspe) poruka se šalje normalno, bez komentara.
-  LLM_MODEL           model koji piše komentar (podrazumevano gemini-2.5-flash)
+  LLM_MODEL           model koji piše komentar (podrazumevano gemini-3.5-flash-lite)
   DRY_RUN=1           ne šalje poruku, nego je samo ispiše
 """
 
@@ -86,7 +86,7 @@ def fetch_chart(attempts: int = 3) -> list[dict]:
                     "title": t.get("title_short") or t.get("title", "Nepoznato"),
                     "artist": (t.get("artist") or {}).get("name", "Nepoznat izvođač"),
                     "album": (t.get("album") or {}).get("title", ""),
-                    "cover": (t.get("album") or {}).get("cover_medium", ""),
+                    "cover": (t.get("album") or {}).get("cover_xl", ""),   # 1000x1000 omot
                     "link": t.get("link", ""),
                     "duration": int(t.get("duration") or 0),
                 }
@@ -263,6 +263,31 @@ def send_telegram(text: str) -> None:
         raise RuntimeError(f"Telegram je vratio grešku: {result}")
 
 
+def send_cover(track: dict) -> None:
+    """Šalje omot albuma pesme broj 1 kao sliku, sa kratkim opisom ispod."""
+    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+    chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
+    e = lambda x: html.escape(x, quote=False)
+    body = json.dumps({
+        "chat_id": chat_id,
+        "photo": track["cover"],          # Telegram sam preuzme sliku sa Deezer adrese
+        "caption": f"Broj 1 danas: <b>{e(track['title'])}</b>\n{e(track['artist'])}",
+        "parse_mode": "HTML",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendPhoto",
+        data=body, headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Telegram je odbio sliku ({exc.code}): {detail}") from None
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram je vratio grešku za sliku: {result}")
+
+
 def send_error_message(error: Exception) -> None:
     """Ako nešto pukne, javi to porukom umesto da agent samo ćuti."""
     try:
@@ -292,8 +317,15 @@ def main() -> int:
         message = build_message(chart[:TOP_N], prev, now, manual, comment)
 
         if dry_run:
+            print(f"DRY_RUN: slika nije poslata: {chart[0]['cover'] or '(nema omota)'}")
             print(f"DRY_RUN: poruka nije poslata\n\n{message}")
         else:
+            # Slika je dodatak: ako ne uspe, lista svejedno ide.
+            if chart[0]["cover"]:
+                try:
+                    send_cover(chart[0])
+                except Exception as exc:
+                    print(f"Omot nije poslat ({exc}), šaljem samo listu.", file=sys.stderr)
             send_telegram(message)
             print("Poruka poslata na Telegram.")
 
