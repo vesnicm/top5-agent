@@ -12,11 +12,10 @@ Potrebne promenljive okruženja (na GitHub-u se podešavaju kao "Secrets"):
   TELEGRAM_CHAT_ID    broj tvog četa sa botom
 
 Opciono:
-  GITHUB_TOKEN        token za GitHub Models (besplatan LLM); u GitHub Actions ga
-                      workflow sam prosleđuje, ništa ne podešavaš. Ako postoji,
-                      poruci se dodaje kratak komentar koji napiše LLM. Bez tokena
-                      (ili ako poziv ne uspe) poruka se šalje normalno, bez komentara.
-  LLM_MODEL           model koji piše komentar (podrazumevano openai/gpt-4.1-mini)
+  GEMINI_API_KEY      besplatan ključ za Google Gemini API (aistudio.google.com); ako
+                      postoji, poruci se dodaje kratak komentar koji napiše LLM. Bez
+                      ključa (ili ako poziv ne uspe) poruka se šalje normalno, bez komentara.
+  LLM_MODEL           model koji piše komentar (podrazumevano gemini-2.5-flash)
   DRY_RUN=1           ne šalje poruku, nego je samo ispiše
 """
 
@@ -26,6 +25,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -40,8 +40,8 @@ DEEZER_URL = f"https://api.deezer.com/chart/0/tracks?limit={COMPARE_DEPTH}"
 STATE_FILE = Path(__file__).resolve().parent / "state" / "history.json"
 HISTORY_DAYS = 14
 
-LLM_URL = "https://models.github.ai/inference/chat/completions"   # GitHub Models (besplatno)
-DEFAULT_MODEL = "openai/gpt-4.1-mini"
+LLM_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"  # Google Gemini
+DEFAULT_MODEL = "gemini-2.5-flash"
 COMMENT_MAX_CHARS = 400       # LLM komentar se seče na ovu dužinu, da poruka ostane kratka
 
 DANI = ["ponedeljak", "utorak", "sreda", "četvrtak", "petak", "subota", "nedelja"]
@@ -138,19 +138,20 @@ def movement(track_id: int, position: int, prev: dict | None) -> tuple[str, str]
     return "=", "#888780"
 
 
-# ------------------------------------------- LLM komentar (GitHub Models, besplatno)
+# ---------------------------------------- LLM komentar (Google Gemini, besplatno)
 def generate_comment(top: list[dict], prev: dict | None, attempts: int = 2) -> str | None:
     """
-    Traži od LLM-a (preko besplatnog GitHub Models API-ja) kratak komentar dana
+    Traži od LLM-a (Google Gemini API, besplatan nivo) kratak komentar dana
     na osnovu današnjeg top 5. Vraća tekst ili None.
 
-    Komentar je dodatak: ako nema tokena ili poziv ne uspe, vraća None i
+    Komentar je dodatak: ako nema ključa ili poziv ne uspe, vraća None i
     agent svejedno šalje običnu poruku (LLM nikad ne sme da obori slanje liste).
     """
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if not token:
-        print("GITHUB_TOKEN nije podešen, šaljem poruku bez komentara.", file=sys.stderr)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print("GEMINI_API_KEY nije podešen, šaljem poruku bez komentara.", file=sys.stderr)
         return None
+    model = os.environ.get("LLM_MODEL", "").strip() or DEFAULT_MODEL
 
     # LLM dobija samo podatke koje već imamo; ne tražimo od njega da "zna" pesme.
     lista = []
@@ -166,38 +167,38 @@ def generate_comment(top: list[dict], prev: dict | None, attempts: int = 2) -> s
     )
     system = (
         "Pišeš kratak jutarnji komentar uz dnevnu top listu pesama, za poruku na Telegramu. "
-        "Piši na srpskom jezikom (latinica), najviše 2 rečenice, opušteno i bez emotikona. "
+        "Piši na srpskom jeziku (latinica), najviše 2 rečenice, opušteno i bez emotikona. "
         "Osvrni se na ono što se vidi u listi: ko je na vrhu, ima li novih pesama, ko se penje ili pada. "
         "Koristi isključivo podatke koje dobiješ. Ne izmišljaj činjenice o pesmama, "
         "albumima, izvođačima ili njihovim rezultatima. Vrati samo tekst komentara."
     )
     body = json.dumps({
-        "model": os.environ.get("LLM_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
-        "max_tokens": 200,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        # Ima mesta i za "razmišljanje" modela; sam komentar se svakako seče na COMMENT_MAX_CHARS.
+        "generationConfig": {"maxOutputTokens": 1024},
     }).encode("utf-8")
+    url = LLM_URL.format(model=urllib.parse.quote(model, safe=""))
 
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
             req = urllib.request.Request(
-                LLM_URL, data=body,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                    "Content-Type": "application/json",
-                },
+                url, data=body,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
-                payload = json.load(resp)
-            choices = payload.get("choices") or [{}]
-            text = ((choices[0].get("message") or {}).get("content") or "").strip()
+                raw = resp.read().decode("utf-8", "replace")
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                raise RuntimeError(f"LLM nije vratio JSON, nego: {raw[:200]!r}") from None
+            candidates = payload.get("candidates") or []
+            parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
             if not text:
-                raise RuntimeError("LLM je vratio prazan odgovor")
+                reason = candidates[0].get("finishReason") if candidates else payload.get("promptFeedback")
+                raise RuntimeError(f"LLM je vratio prazan odgovor ({reason})")
             return text[:COMMENT_MAX_CHARS]
         except urllib.error.HTTPError as exc:
             last_error = f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:200]}"
