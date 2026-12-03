@@ -86,7 +86,7 @@ def fetch_chart(attempts: int = 3) -> list[dict]:
                     "title": t.get("title_short") or t.get("title", "Nepoznato"),
                     "artist": (t.get("artist") or {}).get("name", "Nepoznat izvođač"),
                     "album": (t.get("album") or {}).get("title", ""),
-                    "cover": (t.get("album") or {}).get("cover_xl", ""),   # 1000x1000 omot
+                    "cover": (t.get("album") or {}).get("cover_medium", ""),   # 250x250 omot: manja slika u Telegram-u
                     "link": t.get("link", ""),
                     "duration": int(t.get("duration") or 0),
                 }
@@ -240,52 +240,56 @@ def build_message(top: list[dict], prev: dict | None, now: datetime, manual: boo
     return "\n".join(lines)
 
 
-def send_telegram(text: str) -> None:
+def telegram_call(method: str, payload: dict, attempts: int = 3) -> None:
+    """
+    Poziva Telegram Bot API (sendMessage, sendPhoto...). Ako veza pukne
+    (npr. "Connection reset by peer") ili Telegram privremeno ne radi,
+    pokuša ponovo, do 3 puta. Pogrešan token ili chat ID ne pokušava ponovo.
+    """
     token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-    chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
-    body = json.dumps({
-        "chat_id": chat_id,
+    payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"].strip(), **payload}
+    body = json.dumps(payload).encode("utf-8")
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/{method}",
+            data=body, headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                result = json.load(resp)
+            if not result.get("ok"):
+                raise RuntimeError(f"Telegram je vratio grešku: {result}")
+            return
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            last_error = RuntimeError(f"Telegram je odbio zahtev {method} ({exc.code}): {detail}")
+            if exc.code < 500 and exc.code != 429:
+                break  # greška u zahtevu: ponovni pokušaj ne pomaže
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+            last_error = RuntimeError(f"Veza sa Telegram-om je pukla ({method}): {exc}")
+        print(f"Telegram pokušaj {attempt}/{attempts} nije uspeo: {last_error}", file=sys.stderr)
+        if attempt < attempts:
+            time.sleep(5 * attempt)
+    raise last_error
+
+
+def send_telegram(text: str) -> None:
+    telegram_call("sendMessage", {
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=body, headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.load(resp)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
-        raise RuntimeError(f"Telegram je odbio poruku ({exc.code}): {detail}") from None
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram je vratio grešku: {result}")
+    })
 
 
 def send_cover(track: dict) -> None:
     """Šalje omot albuma pesme broj 1 kao sliku, sa kratkim opisom ispod."""
-    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-    chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
     e = lambda x: html.escape(x, quote=False)
-    body = json.dumps({
-        "chat_id": chat_id,
+    telegram_call("sendPhoto", {
         "photo": track["cover"],          # Telegram sam preuzme sliku sa Deezer adrese
         "caption": f"Broj 1 danas: <b>{e(track['title'])}</b>\n{e(track['artist'])}",
         "parse_mode": "HTML",
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendPhoto",
-        data=body, headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.load(resp)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
-        raise RuntimeError(f"Telegram je odbio sliku ({exc.code}): {detail}") from None
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram je vratio grešku za sliku: {result}")
+    })
 
 
 def send_error_message(error: Exception) -> None:
